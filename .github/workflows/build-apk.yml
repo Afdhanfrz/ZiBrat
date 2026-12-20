@@ -1,0 +1,105 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, add-android-apk]
+    paths:
+      - index.html
+      - android/**
+      - .github/workflows/build-apk.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # Runner GitHub sudah membawa Android SDK; tinggal terima lisensi + pasang platform.
+      - name: Install Android SDK packages
+        run: |
+          SDKM="$(command -v sdkmanager || ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -1)"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-34" "build-tools;34.0.0"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      # index.html di repo tetap murni (tetap jalan sebagai web biasa).
+      # Khusus untuk APK, salinannya diberi satu tag <script> yang menyambungkan
+      # tombol Simpan / Bagikan / Salin ke fungsi native Android.
+      - name: Prepare web assets
+        run: |
+          mkdir -p android/app/src/main/assets
+          cp android/zibrat-bridge.js android/app/src/main/assets/zibrat-bridge.js
+          python3 - <<'PY'
+          import re, pathlib
+          src = pathlib.Path("index.html").read_text(encoding="utf-8")
+          tag = '<script src="zibrat-bridge.js"></script>'
+          out, n = re.subn(r"<head>", "<head>\n" + tag, src, count=1, flags=re.I)
+          if n != 1:
+              raise SystemExit("Tag <head> tidak ditemukan di index.html")
+          pathlib.Path("android/app/src/main/assets/index.html").write_text(out, encoding="utf-8")
+          PY
+
+      # Tanpa secret: key dibuat baru tiap build (APK bisa dipasang, tapi tidak bisa
+      # menimpa versi lama yang ditandatangani key lain -> uninstall dulu).
+      # Dengan secret: key tetap sama, jadi update bisa langsung menimpa.
+      - name: Prepare signing key
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          KS="$RUNNER_TEMP/zibrat.jks"
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > "$KS"
+            ALIAS="${KS_ALIAS:-zibrat}"
+            KPASS="${KEY_PASS:-$KS_PASS}"
+            SPASS="$KS_PASS"
+          else
+            ALIAS="zibrat"; SPASS="zibrat-ci"; KPASS="zibrat-ci"
+            keytool -genkeypair -keystore "$KS" -storepass "$SPASS" -keypass "$KPASS" \
+              -alias "$ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=ZiBrat, O=ZiBrat, C=ID"
+          fi
+          {
+            echo "KEYSTORE_PATH=$KS"
+            echo "KEYSTORE_PASSWORD=$SPASS"
+            echo "KEY_ALIAS=$ALIAS"
+            echo "KEY_PASSWORD=$KPASS"
+          } >> "$GITHUB_ENV"
+
+      - name: Build release APK
+        working-directory: android
+        run: gradle --no-daemon assembleRelease -PversionCode=${{ github.run_number }}
+
+      - name: Collect APK
+        run: cp android/app/build/outputs/apk/release/app-release.apk ZiBrat.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ZiBrat-apk
+          path: ZiBrat.apk
+
+      - name: Publish release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-${{ github.run_number }}
+          name: ZiBrat APK #${{ github.run_number }}
+          files: ZiBrat.apk
